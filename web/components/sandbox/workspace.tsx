@@ -14,6 +14,7 @@ import Link from "next/link";
 import { PseudocodeEditor, JumpRequest } from "./pseudocode-editor";
 import { ResultsPane, TerminalEntry } from "./results-pane";
 import { TestCasesPanel } from "./test-cases-panel";
+import { EditorTabs, EditorTab, tabLabel } from "./editor-tabs";
 import { runTestCase, TestCase, TestResult } from "@/lib/test-runner";
 import { cn } from "@/lib/utils";
 import { SettingsModal } from "./settings-modal";
@@ -35,6 +36,22 @@ const INSPECT_DEBOUNCE_MS = 250;
 
 let testCaseSeq = 0;
 const newTestCase = (): TestCase => ({ id: `case-${++testCaseSeq}`, input: "", expected: "" });
+
+const TABS_STORAGE_KEY = "pseudo-editor-tabs";
+
+const newTabId = () => `tab-${crypto.randomUUID()}`;
+
+/** Lowest unused "Untitled-N" name, like VS Code. */
+function nextUntitledName(tabs: EditorTab[]): string {
+  const used = new Set(tabs.map((t) => t.untitledName));
+  let n = 1;
+  while (used.has(`Untitled-${n}`)) n++;
+  return `Untitled-${n}`;
+}
+
+const FIRST_TAB: EditorTab = { id: "tab-initial", untitledName: "Untitled-1", code: "" };
+/** Tabs before anything is restored or edited; never written to storage. */
+const INITIAL_TABS: EditorTab[] = [FIRST_TAB];
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
@@ -110,7 +127,17 @@ function ResizeHandle({
 }
 
 export function Workspace() {
-  const [code, setCode] = useState<string>("");
+  // Editor tabs: each tab holds its own program; `code` is the active tab's text.
+  const [tabs, setTabs] = useState<EditorTab[]>(INITIAL_TABS);
+  const [activeTabId, setActiveTabId] = useState<string>(FIRST_TAB.id);
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const code = activeTab.code;
+  const setCode = useCallback(
+    (value: string) => {
+      setTabs((prev) => prev.map((t) => (t.id === activeTabId ? { ...t, code: value } : t)));
+    },
+    [activeTabId]
+  );
   const [entries, setEntries] = useState<TerminalEntry[]>([]);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [isWaitingInput, setIsWaitingInput] = useState<boolean>(false);
@@ -160,6 +187,133 @@ export function Workspace() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Restore tabs saved in an earlier visit (after mount, to avoid a hydration mismatch).
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(TABS_STORAGE_KEY) ?? "null");
+      if (saved && Array.isArray(saved.tabs) && saved.tabs.length > 0) {
+        const restored: EditorTab[] = saved.tabs
+          .filter((t: unknown): t is EditorTab => {
+            const o = t as EditorTab;
+            return !!o && typeof o.id === "string" && typeof o.code === "string" && typeof o.untitledName === "string";
+          })
+          .map((t: EditorTab) => ({ id: t.id, untitledName: t.untitledName, code: t.code }));
+        if (restored.length > 0) {
+          // Reading storage must wait until after hydration, so this runs in an effect.
+          // eslint-disable-next-line react-hooks/set-state-in-effect
+          setTabs(restored);
+          setActiveTabId(
+            restored.some((t) => t.id === saved.activeId) ? saved.activeId : restored[0].id
+          );
+        }
+      }
+    } catch {
+      // ignore corrupt storage
+    }
+  }, []);
+
+  // Persist tabs so work survives a reload. The untouched starting tab is skipped,
+  // so it can't overwrite saved tabs before they are restored.
+  useEffect(() => {
+    if (tabs === INITIAL_TABS) return;
+    try {
+      localStorage.setItem(TABS_STORAGE_KEY, JSON.stringify({ tabs, activeId: activeTabId }));
+    } catch {
+      // storage full / unavailable
+    }
+  }, [tabs, activeTabId]);
+
+  const selectTab = useCallback(
+    (id: string) => {
+      if (id === activeTabId) return;
+      const target = tabs.find((t) => t.id === id);
+      if (!target) return;
+      soundDown("Enter");
+      setActiveTabId(id);
+      // Show the new tab's diagnostics right away instead of after the debounce.
+      try {
+        setInspectData(target.code.trim() ? inspectSource(target.code) : null);
+      } catch {
+        setInspectData(null);
+      }
+      // Focus the editor of the newly opened tab.
+      setJumpTo({ line: 1, col: 1, nonce: Date.now() });
+      setMobilePane("code");
+      setEditorMode((m) => (m === "minimized" ? "normal" : m));
+    },
+    [activeTabId, tabs, soundDown]
+  );
+
+  const newTab = useCallback(() => {
+    soundDown("Enter");
+    const tab: EditorTab = { id: newTabId(), untitledName: nextUntitledName(tabs), code: "" };
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+    setInspectData(null);
+    setJumpTo({ line: 1, col: 1, nonce: Date.now() });
+    setMobilePane("code");
+    setEditorMode((m) => (m === "minimized" ? "normal" : m));
+  }, [tabs, soundDown]);
+
+  const closeTab = useCallback(
+    (id: string) => {
+      const idx = tabs.findIndex((t) => t.id === id);
+      if (idx < 0) return;
+      const tab = tabs[idx];
+      if (
+        tab.code.trim() &&
+        !window.confirm(`Tutup "${tabLabel(tab)}"? Kode di tab ini akan hilang.`)
+      ) {
+        return;
+      }
+      soundDown("Backspace");
+      const remaining = tabs.filter((t) => t.id !== id);
+      if (remaining.length === 0) {
+        // Closing the last tab leaves a fresh empty one.
+        const fresh: EditorTab = { id: newTabId(), untitledName: "Untitled-1", code: "" };
+        setTabs([fresh]);
+        setActiveTabId(fresh.id);
+        setInspectData(null);
+        return;
+      }
+      setTabs(remaining);
+      if (id === activeTabId) {
+        // Like VS Code: open the tab to the right, else the one to the left.
+        const next = remaining[Math.min(idx, remaining.length - 1)];
+        setActiveTabId(next.id);
+        try {
+          setInspectData(next.code.trim() ? inspectSource(next.code) : null);
+        } catch {
+          setInspectData(null);
+        }
+      }
+    },
+    [tabs, activeTabId, soundDown]
+  );
+
+  // Alt + N: new tab, Alt + W: close tab, Alt + → / ←: next / previous tab.
+  // (Ctrl + T / W / Tab are reserved by browsers.)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const step = (dir: number) => {
+        const idx = tabs.findIndex((t) => t.id === activeTabId);
+        selectTab(tabs[(idx + dir + tabs.length) % tabs.length].id);
+      };
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        newTab();
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        closeTab(activeTabId);
+      } else if (e.altKey && !e.ctrlKey && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+        e.preventDefault();
+        step(e.key === "ArrowRight" ? 1 : -1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tabs, activeTabId, selectTab, newTab, closeTab]);
 
   // Live in-browser inspection (lexer + parser + checker + lint) on code changes
   useEffect(() => {
@@ -277,7 +431,7 @@ export function Workspace() {
       {
         id: crypto.randomUUID(),
         type: "command",
-        text: "pseudo run program.pseudo",
+        text: `pseudo run ${tabLabel(activeTab).replace(/\.pseudo$/, "")}.pseudo`,
       },
     ]);
 
@@ -534,6 +688,17 @@ export function Workspace() {
           )}
         >
           <PseudocodeEditor
+            key={activeTab.id}
+            fileName={tabLabel(activeTab)}
+            tabBar={
+              <EditorTabs
+                tabs={tabs}
+                activeId={activeTab.id}
+                onSelect={selectTab}
+                onClose={closeTab}
+                onNew={newTab}
+              />
+            }
             code={code}
             onChange={setCode}
             onRun={runCode}

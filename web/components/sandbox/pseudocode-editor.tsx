@@ -143,6 +143,10 @@ interface PseudocodeEditorProps {
   windowMode?: "normal" | "minimized" | "maximized";
   onToggleMinimize?: () => void;
   onToggleMaximize?: () => void;
+  /** Name of the open file, shown in the header. */
+  fileName?: string;
+  /** Tab strip rendered between the header and the code (hidden when minimized). */
+  tabBar?: React.ReactNode;
 }
 
 export function PseudocodeEditor({
@@ -160,6 +164,8 @@ export function PseudocodeEditor({
   windowMode = "normal",
   onToggleMinimize,
   onToggleMaximize,
+  fileName = "program.pseudo",
+  tabBar,
 }: PseudocodeEditorProps) {
   const isMinimized = windowMode === "minimized";
   const isMaximized = windowMode === "maximized";
@@ -678,7 +684,7 @@ export function PseudocodeEditor({
               KODE PSEUDOCODE
             </span>
             <span className="text-[#64748b] dark:text-neutral-400 font-mono text-xs hidden sm:inline-flex items-center gap-1.5">
-              <span>program.pseudo</span>
+              <span className="max-w-[16rem] truncate">{fileName}</span>
               <span className="text-[#cbd5e1] dark:text-neutral-600">•</span>
               <span className="text-[#16a34a] dark:text-emerald-400/80">UTF-8</span>
             </span>
@@ -795,6 +801,7 @@ export function PseudocodeEditor({
 
       {!isMinimized && (
         <>
+          {tabBar}
           {/* Code Editor Body */}
           <div
             ref={editorBodyRef}
